@@ -318,6 +318,17 @@ legend{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--
 .star:disabled{opacity:.5;cursor:wait}
 .scroll{max-height:560px;overflow:auto}
 .scroll thead th{position:sticky;top:0;background:var(--surface);z-index:1}
+/* in testing lane and priority list */
+.lane.c-Testing .lh .ct{background:var(--amber-soft);color:var(--amber)}
+.lane.c-Testing{box-shadow:inset 0 3px 0 var(--amber-fill)}
+.vw{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--mute)}
+.vw .chips{min-height:34px;align-items:center}
+.prio td.rk{width:38px;text-align:center}
+.prio .rkn{display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;border-radius:50%;background:var(--surface2);font-weight:700;font-size:12px}
+.prio tr.next td{background:var(--accent-soft)}
+.prio tr.next .rkn{background:var(--accent);color:var(--accent-ink)}
+.prio .why{display:flex;flex-wrap:wrap;gap:4px}
+.prio .sub{font-size:12px;color:var(--mute)}
 @media (max-width:560px){.top{position:static}.lane{flex:0 0 84vw}.tabs button{padding:8px 10px}}
 </style>
 
@@ -366,6 +377,7 @@ legend{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--
     <div class="bar">
       <label>Sprint<select id="bdSprint"></select></label>
       <label>Assigned to<select id="bdDev"></select></label>
+      <div class="vw" id="bdView" role="group" aria-label="Board view"><span>View</span><div class="chips"><button class="chip" type="button" data-view="kanban" aria-pressed="true">Kanban</button><button class="chip" type="button" data-view="priority" aria-pressed="false">Priority list</button></div></div>
     </div>
     <div id="bdBody"></div>
   </section>
@@ -1521,10 +1533,49 @@ SB.dep={btn,othersBtn,status,waitDays,waitersOf,loadAll,open,bind,onChange:null,
 
 (function(){
 'use strict';
-const {RW,RW_OPTS,$,$$,esc,cfg,r1,mondayOf,atMidnight,fmtD,S,avatar,SIZES,toast,openPop}=SB;
+const {RW,RW_OPTS,$,$$,esc,cfg,r1,mondayOf,atMidnight,fmtD,S,avatar,SIZES,toast,openPop,bizDays,api}=SB;
 const D=SB.data,O=SB.ov;
 let tok=0;
 const cur={ds:null,dev:'',lanes:[]};
+/* In Testing is a lane on the board only. The item stays In Progress in Azure DevOps and a work item comment records the move. */
+const TEST='__test';
+const TEST_IN=/^\[Board\]\s*In Testing\b/i,TEST_OUT=/^\[Board\]\s*Back in development\b/i;
+const testLane={key:TEST,label:'In Testing',cat:'Testing',rank:1.5,i:98,types:[],tip:'Dev has finished and the item is with QA. It is still In Progress in Azure DevOps. A comment on the item records the move.'};
+const inTest=it=>!!(it.testing&&it.cat==='InProgress');
+const laneKey=(it,lanes)=>it._to||(inTest(it)?TEST:(D.laneOf(it,lanes)||{}).key);
+const canGo=(it,lane)=>lane.key===TEST?it.cat==='InProgress':!!D.laneStateFor(it,lane);
+const plainTxt=h=>{const t=new DOMParser().parseFromString(String(h||'').replace(/<br\s*\/?>/gi,'\n').replace(/<\/(div|p|li)>/gi,'\n'),'text/html');return (t.body.textContent||'').trim()};
+function readTesting(it,list){
+  const ev=list.map(c=>({at:new Date(c.createdDate),t:plainTxt(c.text)})).filter(e=>TEST_IN.test(e.t)||TEST_OUT.test(e.t)).sort((a,b)=>b.at-a.at);
+  const last=ev[0];
+  /* a state change after the comment ends testing, so a card that was moved on in Azure DevOps does not come back */
+  const on=!!(last&&TEST_IN.test(last.t)&&(!it.sc||last.at>it.sc));
+  it.testing=on;it.testAt=on?last.at:null;it.testLoaded=true;
+}
+async function loadTesting(ds,dev){
+  const todo=ds.items.filter(i=>i.dev===dev&&i.cat==='InProgress'&&!i.testLoaded);
+  let changed=0,n=0;
+  const run=async()=>{while(n<todo.length){
+    const it=todo[n++];
+    if(!(it.comments>0)){it.testLoaded=true;continue}
+    try{
+      const r=await api('wit/workItems/'+it.id+'/comments?api-version=7.1-preview.4&order=desc&$top=50');
+      const was=!!it.testing;readTesting(it,r.comments||[]);if(was!==!!it.testing)changed++;
+    }catch(e){it.testLoaded=true}
+  }};
+  await Promise.all(Array.from({length:Math.min(5,todo.length)},run));
+  return changed;
+}
+async function setTesting(it,on){
+  const text=on?'[Board] In Testing: this item is now in testing, between Dev and QA. The state stays '+it.state+'.':'[Board] Back in development: this item has left testing and is '+it.state+' again.';
+  await api('wit/workItems/'+it.id+'/comments?api-version=7.1-preview.4',{method:'POST',body:{text:esc(text)}});
+  it.testing=on;it.testAt=on?new Date():null;it.testLoaded=true;it.comments=(it.comments||0)+1;
+}
+function syncView(){
+  const v=S.ui.board&&S.ui.board.view==='priority'?'priority':'kanban';
+  $$('#bdView [data-view]').forEach(b=>b.setAttribute('aria-pressed',String(b.getAttribute('data-view')===v)));
+  return v;
+}
 let dragId=null;
 
 function fillDevSelect(){
@@ -1546,7 +1597,7 @@ async function show(force){
     if(S.ui.board.iter&&Array.from(ssel.options).some(o=>o.value===S.ui.board.iter))ssel.value=S.ui.board.iter;
     if(S.ui.board.dev)$('#bdDev').value=S.ui.board.dev;
     const iter=ssel.value,dev=$('#bdDev').value;
-    S.ui.board={iter,dev};SB.saveUI();
+    S.ui.board={iter,dev,view:(S.ui.board&&S.ui.board.view)||'kanban'};SB.saveUI();syncView();
     if(!iter||!dev){cur.ds=null;empty('Choose a sprint and a developer','The board stays empty until both are picked.');SB.setStatus('');return}
     SB.setStatus('Reading the sprint…');
     const ds=await D.loadSprint(iter,force);
@@ -1554,6 +1605,7 @@ async function show(force){
     cur.ds=ds;cur.dev=dev;
     render();
     SB.dep.loadAll(ds).then(()=>{if(cur.ds===ds&&S.view==='board')render()});
+    loadTesting(ds,dev).then(n=>{if(n&&cur.ds===ds&&cur.dev===dev&&S.view==='board')render()});
     SB.setStatus(ds.items.length+' items in the sprint · updated '+new Date(ds.loadedAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}));
   }catch(e){if(me===tok)body.innerHTML=O.errBanner(e);SB.setStatus('')}
 }
@@ -1576,13 +1628,14 @@ function dueInfo(it){
 const DUE_PILL={over:'red',soon:'amber',later:'green',none:'dueno',done:''};
 function card(it){
   const due=dueInfo(it);
-  const stuck=(it.cat==='InProgress'||it.cat==='Resolved')&&it.age>cfg.stuck;
+  const tAge=inTest(it)&&it.testAt?bizDays(it.testAt,new Date()):null;
+  const stuck=(it.cat==='InProgress'||it.cat==='Resolved')&&(tAge!=null?tAge:it.age)>cfg.stuck;
   const size=it.size?'<button type="button" class="size '+it.size+'" data-act="size" title="'+(it.size==='XL'?'XL: split this into smaller items. ':'')+r1(it.hours0)+' h in Azure DevOps. Click to change the size.">'+it.size+'</button>':'<button type="button" class="size none" data-act="size" title="No effort set. Click to pick a size.">No size</button>';
   return '<div class="card'+(it.rej?' rej':'')+(it._to?' saving':'')+(due&&due.k!=='done'?' dued due-'+due.k:'')+'" draggable="true" data-id="'+it.id+'">'+
     '<div class="ln first"><span class="lg1">'+SB.dep.btn(it)+SB.dep.othersBtn(it,cur.ds)+'<span class="tp">'+esc(it.type)+' '+it.id+'</span></span><button type="button" class="mvb" data-act="move" aria-label="Move this item to another state" title="Move to another state">⋯</button></div>'+
     '<a class="tt" href="'+esc(it.url)+'" target="_blank" rel="noopener">'+esc(it.title||('Work item '+it.id))+'</a>'+
     '<div class="ln">'+(it.client?'<span class="pill accent">'+esc(it.client)+'</span>':'<span class="pill">No client</span>')+sevPill(it)+(it.pri!=null?'<span class="pill '+(it.p1?'amber':'')+'">P'+it.pri+'</span>':'')+(it.blocked?'<span class="pill red">Blocked</span>':'')+(it.rej?'<span class="pill red" title="Returned by QA or the client. Tracked as separate effort.">Test rejected</span>':'')+'</div>'+
-    '<div class="ln">'+size+'<span class="mono" style="'+(stuck?'color:var(--amber)':'')+'">'+it.age+' d in '+esc(it.state)+'</span>'+(due?'<span class="pill '+DUE_PILL[due.k]+'" title="'+esc(due.tip)+'">'+esc(due.label)+'</span>':'')+'</div>'+(it.rej&&it.open?'<div class="ln rwsel" role="group" aria-label="Rework hours"><span class="rwl">Rework</span>'+RW_OPTS.map(h=>'<button type="button" data-act="rw" data-h="'+h+'" class="'+(it.rwHours===h?'on':'')+'" aria-pressed="'+(it.rwHours===h)+'" title="Rework hours. Kept in this browser only, not written to Azure DevOps.">'+h+' h</button>').join('')+(it.rwNone?'<span class="rwn" title="Pick 1, 3 or 5 hours">?</span>':'')+'</div>':'')+'</div>';
+    '<div class="ln">'+size+'<span class="mono" style="'+(stuck?'color:var(--amber)':'')+'">'+(tAge!=null?tAge+' d in testing':it.age+' d in '+esc(it.state))+'</span>'+(due?'<span class="pill '+DUE_PILL[due.k]+'" title="'+esc(due.tip)+'">'+esc(due.label)+'</span>':'')+'</div>'+(it.rej&&it.open?'<div class="ln rwsel" role="group" aria-label="Rework hours"><span class="rwl">Rework</span>'+RW_OPTS.map(h=>'<button type="button" data-act="rw" data-h="'+h+'" class="'+(it.rwHours===h?'on':'')+'" aria-pressed="'+(it.rwHours===h)+'" title="Rework hours. Kept in this browser only, not written to Azure DevOps.">'+h+' h</button>').join('')+(it.rwNone?'<span class="rwn" title="Pick 1, 3 or 5 hours">?</span>':'')+'</div>':'')+'</div>';
 }
 function render(){
   const ds=cur.ds;if(!ds)return;
@@ -1591,7 +1644,10 @@ function render(){
   /* lanes, with any state the types do not list added at the end */
   const lanes=D.lanesFor(SB.list(cfg.boardTypes));
   mine.forEach(i=>{if(!D.laneOf(i,lanes))lanes.push({key:i.state,label:i.state,cat:i.cat,rank:1,i:99,types:[i.type]})});
+  const di=lanes.findIndex(l=>l.key==='__done');
+  lanes.splice(di<0?lanes.length:di,0,testLane);
   cur.lanes=lanes;
+  const view=syncView();
   const hours=mine.reduce((s,i)=>s+i.hours,0),noEff=mine.filter(i=>!(i.hours>0)).length;
   const rw=mine.filter(i=>i.rej&&i.open),rwH=rw.reduce((s,i)=>s+i.rwHours,0);
   const wk=mondayOf(info&&info.finish<now?info.finish:now);
@@ -1615,29 +1671,100 @@ function render(){
     '<div class="stat '+(waiters.some(w=>SB.dep.status(w)==='overdue')?'red':(waiters.length?'amber':''))+'"><b class="num">'+waiters.length+'</b><span>Others waiting on '+esc(cur.dev)+(waiters.length?': '+esc(Array.from(new Set(waiters.map(w=>w.dev||w.who))).join(', ')):'')+'</span></div></div>';
   const head='<div class="devhead"><div class="who">'+avatar(cur.dev,'lg')+'<div><h2>'+esc(cur.dev)+'</h2><div class="sub">'+mine.length+(mine.length===1?' bug or task':' bugs and tasks')+(info?' · '+esc(info.name):'')+'</div><button class="btn sm" type="button" data-act="photo" style="margin-top:4px">Change photo</button></div></div>'+stats+'</div>';
   const cols=lanes.map(l=>{
-    const its=mine.filter(i=>{const lk=i._to||(D.laneOf(i,lanes)||{}).key;return lk===l.key});
+    const its=mine.filter(i=>laneKey(i,lanes)===l.key);
     its.sort((a,b)=>l.cat==='Completed'?((b.sc||0)-(a.sc||0)):(((b.rej?1:0)-(a.rej?1:0))||(b.critical-a.critical)||((a.pri||9)-(b.pri||9))||b.age-a.age));
-    return '<div class="lane c-'+l.cat+'" data-lane="'+esc(l.key)+'"><div class="lh"><b>'+esc(l.label)+'</b><span class="ct num">'+its.length+'</span></div><div class="cards">'+its.map(card).join('')+'</div></div>';
+    return '<div class="lane c-'+l.cat+'" data-lane="'+esc(l.key)+'"'+(l.tip?' title="'+esc(l.tip)+'"':'')+'><div class="lh"><b>'+esc(l.label)+'</b><span class="ct num">'+its.length+'</span></div><div class="cards">'+its.map(card).join('')+'</div></div>';
   }).join('');
-  $('#bdBody').innerHTML=head+(mine.length?'':'<div class="banner">Nothing is assigned to '+esc(cur.dev)+' in this sprint.</div>')+'<div class="duelg" aria-label="Due date colours"><span>Due date:</span><i><span class="dot red"></span>Overdue</i><i><span class="dot amber"></span>Today or tomorrow</i><i><span class="dot green"></span>Later</i><i><span class="dot dashed"></span>No due date</i><i>Done items stay neutral</i><i style="margin-left:auto;opacity:.7" title="If you can see this, the due-date version of the board is loaded">Due-date build 25 Nov</i></div><div class="kan" id="kan">'+cols+'</div>';
+  const kanbanHtml='<div class="duelg" aria-label="Due date colours"><span>Due date:</span><i><span class="dot red"></span>Overdue</i><i><span class="dot amber"></span>Today or tomorrow</i><i><span class="dot green"></span>Later</i><i><span class="dot dashed"></span>No due date</i><i>Done items stay neutral</i><i style="margin-left:auto;opacity:.7" title="If you can see this, the due-date version of the board is loaded">Due-date build 25 Nov</i></div><div class="kan" id="kan">'+cols+'</div>';
+  $('#bdBody').innerHTML=head+(mine.length?'':'<div class="banner">Nothing is assigned to '+esc(cur.dev)+' in this sprint.</div>')+(view==='priority'?prioHtml(mine):kanbanHtml);
+}
+
+/* ---------- priority list for one developer ---------- */
+const isMust=it=>it.tags.some(t=>t.toLowerCase()===String(cfg.mustTag||'Must-do').toLowerCase());
+const dueT=it=>it.due&&!isNaN(it.due)?atMidnight(it.due).getTime():Infinity;
+function prioCmp(a,b){
+  return ((isMust(b)?1:0)-(isMust(a)?1:0))||(((b.critical||b.p1)?1:0)-((a.critical||a.p1)?1:0))||((b.rej?1:0)-(a.rej?1:0))||
+    (dueT(a)-dueT(b))||((a.pri==null?9:a.pri)-(b.pri==null?9:b.pri))||((b.cat==='InProgress'?1:0)-(a.cat==='InProgress'?1:0))||(b.age-a.age)||(a.id-b.id);
+}
+const pl=(cls,label,tip)=>'<span class="pill '+cls+'"'+(tip?' title="'+esc(tip)+'"':'')+'>'+esc(label)+'</span>';
+function whyPills(it){
+  const o=[];
+  if(isMust(it))o.push(pl('accent','Must-do','Tagged '+(cfg.mustTag||'Must-do')+' in Azure DevOps'));
+  if(it.critical)o.push(pl('red','Critical','Severity '+it.sev));
+  else if(it.p1)o.push(pl('amber','P1','Priority 1 in Azure DevOps'));
+  if(it.rej)o.push(pl('red','Test rejected','Returned by QA or the client'));
+  if(it.pri!=null&&!it.p1)o.push(pl('','P'+it.pri,'Azure DevOps priority'));
+  return o.length?o.join(''):'<span class="mute">Due date, then priority</span>';
+}
+function dueCellP(it){
+  const d=dueInfo(it);
+  return d&&d.k!=='none'?pl(DUE_PILL[d.k],d.label,d.tip):'<span class="mute">–</span>';
+}
+function sizeCellP(it){
+  return it.size?'<span class="size '+it.size+'" style="cursor:default" title="'+r1(it.hours0)+' h in Azure DevOps">'+it.size+'</span>':'<span class="pill red" title="No effort set in Azure DevOps">No size</span>';
+}
+function statusCellP(it){
+  const t=inTest(it)&&it.testAt?bizDays(it.testAt,new Date()):null;
+  return pl(it.cat==='InProgress'?'open':'',it.state)+'<div class="sub">'+(t!=null?t+' d in testing':it.age+' d in '+esc(it.state))+'</div>';
+}
+function parkReason(it){
+  if(inTest(it))return pl('amber','In Testing','With QA. Still '+it.state+' in Azure DevOps');
+  if(it.waitDev)return pl('amber','Waiting on '+it.waitDev,'Waiting on a dependency');
+  if(it.blocked)return pl('red','Blocked','Tagged '+cfg.blockedTag);
+  return pl('','Resolved','Resolved and waiting to be closed');
+}
+function prioHtml(mine){
+  const open=mine.filter(i=>i.open);
+  const parked=open.filter(i=>inTest(i)||i.blocked||i.waitDev||i.cat==='Resolved');
+  const pset=new Set(parked.map(i=>i.id));
+  const todo=open.filter(i=>!pset.has(i.id)).sort(prioCmp);
+  const hrs=todo.reduce((s,i)=>s+(i.hours||0),0);
+  const row=(it,n)=>'<tr'+(n===1?' class="next"':'')+'><td class="rk"><span class="rkn num">'+n+'</span></td><td>'+O.itemLink(it)+'<div class="sub">'+esc(it.type)+' '+it.id+(it.client?' · '+esc(it.client):'')+(n===1?' · <b>Next up</b>':'')+'</div></td><td><div class="why">'+whyPills(it)+'</div></td><td>'+dueCellP(it)+'</td><td>'+statusCellP(it)+'</td><td>'+sizeCellP(it)+'</td></tr>';
+  let h='<div class="panel prio" style="margin-bottom:14px"><div class="phead"><h3>Priority list for '+esc(cur.dev)+'</h3><span class="sub">'+todo.length+(todo.length===1?' item':' items')+' to work on · '+r1(hrs)+' h</span></div>'+
+    '<p class="sub" style="margin:0 0 10px">Ranked top to bottom: Must-do tag, then Critical or P1, then Test rejected, then the nearest due date, then Azure DevOps priority, then work already started. Blocked, waiting and In Testing items are listed underneath.</p>'+
+    (todo.length?'<div style="overflow-x:auto"><table class="t"><thead><tr><th>#</th><th>Item</th><th>Why it is here</th><th>Due</th><th>State</th><th>Size</th></tr></thead><tbody>'+todo.map((it,i)=>row(it,i+1)).join('')+'</tbody></table></div>':'<p class="sub" style="margin:0">Nothing is waiting on '+esc(cur.dev)+' right now.</p>')+'</div>';
+  if(parked.length){
+    h+='<div class="panel prio"><div class="phead"><h3>Not on '+esc(cur.dev)+' right now</h3><span class="sub">'+parked.length+(parked.length===1?' item':' items')+'</span></div>'+
+      '<div style="overflow-x:auto"><table class="t"><thead><tr><th>Item</th><th>Status</th><th>Due</th><th>State</th><th>Size</th></tr></thead><tbody>'+
+      parked.sort(prioCmp).map(it=>'<tr><td>'+O.itemLink(it)+'<div class="sub">'+esc(it.type)+' '+it.id+(it.client?' · '+esc(it.client):'')+'</div></td><td>'+parkReason(it)+'</td><td>'+dueCellP(it)+'</td><td>'+statusCellP(it)+'</td><td>'+sizeCellP(it)+'</td></tr>').join('')+'</tbody></table></div></div>';
+  }
+  return h;
 }
 
 /* ---------- actions ---------- */
 function findItem(id){return cur.ds&&cur.ds.items.find(i=>i.id===Number(id))}
 async function doMove(it,lane){
   if(it._to)return;
+  const was=laneKey(it,cur.lanes);
+  if(lane.key===TEST){
+    if(it.cat!=='InProgress'){toast('Only items that are In Progress can go to In Testing. "'+it.title+'" is '+it.state+'.','err');render();return}
+    if(was===TEST)return;
+    it._to=TEST;render();
+    try{await setTesting(it,true);toast('In Testing. A comment was added in Azure DevOps. The state stays '+it.state+'.')}
+    catch(e){toast('Could not move "'+it.title+'" to In Testing. '+e.message,'err')}
+    finally{delete it._to;render()}
+    return;
+  }
   const target=D.laneStateFor(it,lane);
   if(!target){toast('Could not move "'+it.title+'". '+it.type+'s do not have a "'+lane.label+'" state.','err');render();return}
-  if(target===it.state)return;
+  if(target===it.state){
+    if(was!==TEST)return;
+    it._to=lane.key;render();
+    try{await setTesting(it,false);toast('Back in '+it.state+'. A comment was added in Azure DevOps.')}
+    catch(e){toast('Could not move "'+it.title+'" out of testing. '+e.message,'err')}
+    finally{delete it._to;render()}
+    return;
+  }
   it._to=lane.key;render();
   try{
     await D.moveItem(it,lane);
+    it.testing=false;it.testAt=null;
     toast('Moved to '+target+(lane.cat==='Completed'&&it.rem===0?'. Remaining work set to 0.':'.'));
   }catch(e){toast('Could not move "'+it.title+'" to '+target+'. '+e.message,'err')}
   finally{delete it._to;render()}
 }
 async function doSize(it,k){
-  it._to=(D.laneOf(it,cur.lanes)||{}).key;render();
+  it._to=laneKey(it,cur.lanes);render();
   try{
     await D.setSize(it,k);
     toast('Size '+k+' saved. '+SB.sizeHours(k)+' h written as Original Estimate'+(it.cat==='Proposed'?' and Remaining Work.':' only.'));
@@ -1647,6 +1774,11 @@ async function doSize(it,k){
 function bind(){
   $('#bdSprint').addEventListener('change',()=>{S.ui.board.iter=$('#bdSprint').value;SB.saveUI();show(false)});
   $('#bdDev').addEventListener('change',()=>{S.ui.board.dev=$('#bdDev').value;SB.saveUI();show(false)});
+  $('#bdView').addEventListener('click',e=>{
+    const b=e.target.closest('[data-view]');if(!b)return;
+    S.ui.board.view=b.getAttribute('data-view')==='priority'?'priority':'kanban';SB.saveUI();syncView();
+    if(cur.ds&&S.view==='board')render();
+  });
   const body=$('#bdBody');
   body.addEventListener('click',e=>{
     const act=e.target.closest('[data-act]');if(!act)return;
@@ -1659,7 +1791,7 @@ function bind(){
         it.cat==='Proposed'?'Writes Original Estimate and Remaining Work.':'Writes Original Estimate only. Remaining Work stays as it is.');
     }else if(a==='dep'){SB.dep.open(it,cur.ds)
     }else if(a==='move'){
-      openPop(act,'Move to',cur.lanes.map(l=>{const ok=!!D.laneStateFor(it,l);return {v:l.key,label:l.label,note:l.key===(D.laneOf(it,cur.lanes)||{}).key?'now':(ok?'':'not for '+it.type),disabled:!ok||l.key===(D.laneOf(it,cur.lanes)||{}).key}}),
+      openPop(act,'Move to',cur.lanes.map(l=>{const ok=canGo(it,l),now=l.key===laneKey(it,cur.lanes);return {v:l.key,label:l.label,note:now?'now':(ok?'':(l.key===TEST?'only In Progress items':'not for '+it.type)),disabled:!ok||now}}),
         k=>{const l=cur.lanes.find(x=>x.key===k);if(l)doMove(it,l)});
     }
   });
@@ -1673,7 +1805,7 @@ function bind(){
     const l=e.target.closest&&e.target.closest('.lane');if(!l||!dragId)return;
     e.preventDefault();
     const it=findItem(dragId),lane=cur.lanes.find(x=>x.key===l.getAttribute('data-lane'));
-    const ok=it&&lane&&D.laneStateFor(it,lane);
+    const ok=it&&lane&&canGo(it,lane);
     $$('.lane.over,.lane.no',body).forEach(n=>{if(n!==l)n.classList.remove('over','no')});
     l.classList.toggle('over',!!ok);l.classList.toggle('no',!ok);
     e.dataTransfer.dropEffect=ok?'move':'none';
@@ -2337,6 +2469,8 @@ function genSprint(it){
     if(k[1]&&a[1]){k[1].tagsOverride='Waiting-Ali';ev(k[1],'[Board] Waiting on Ali · promised '+plus(-2)+'.',6)}
     if(k[2]){k[2].tagsOverride='Dep-Cleared';ev(k[2],'[Board] Waiting on Mark · promised '+plus(-3)+'.',6);ev(k[2],'[Board] Dependency on Mark completed.',3)}
     if(k[3])ev(k[3],'Client confirmed the new format by phone. Waiting for the sample file.',1);
+    const prog=o=>/^(In Progress|Active)$/.test(itemState(o))&&o.rejDay==null&&o.tagsOverride===undefined&&!(o.comments&&o.comments.length);
+    k.filter(prog).slice(0,2).concat(a.filter(prog).slice(0,1)).forEach(o=>ev(o,'[Board] In Testing: this item is now in testing, between Dev and QA. The state stays '+itemState(o)+'.',0.02));
   }
   store.sprints[key]=ids;return ids;
 }
