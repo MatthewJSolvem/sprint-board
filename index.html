@@ -460,9 +460,13 @@ legend{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--
         <label>Must-do tag<input type="text" id="s_mustTag" autocomplete="off"></label>
       </div>
       <div class="fgrid" style="margin-top:10px">
+        <label>Critical tag (needed to pay someone)<input type="text" id="s_dataFixTag" autocomplete="off"></label>
+        <label>Lowest priority client<input type="text" id="s_lowClient" autocomplete="off"></label>
+      </div>
+      <div class="fgrid" style="margin-top:10px">
         <label>Definition of done (one point per line)<textarea id="s_dod" rows="8"></textarea></label>
       </div>
-      <p class="note">Starring an item in Sprint planning adds or removes the Must-do tag in Azure DevOps. "Move to pool" sets the item's iteration to the pool path above, after a second click to confirm. The definition of done is kept in this browser.</p>
+      <p class="note">Starring an item in Sprint planning adds or removes the Must-do tag in Azure DevOps. "Move to pool" sets the item's iteration to the pool path above, after a second click to confirm. Items with the critical tag (Data fix) rank first and are never suggested to leave a sprint. Items for the lowest priority client (One List) rank last on the priority list and are suggested first to leave a sprint, even if they are Must-do, Critical or P1. Tag and client names ignore capital letters, spaces and hyphens. The definition of done is kept in this browser.</p>
     </fieldset>
     <datalist id="dlTypes"></datalist><datalist id="dlFields"></datalist>
     <div class="actions">
@@ -527,7 +531,7 @@ const DEFAULTS={
   org:'SolvemCon',project:'Solvem - SDLC',area:'Solvem - SDLC\\Development Team',iterFilter:'Dev',
   boardTypes:'Bug, Task',masterType:'Master Tracker',stageAnalysis:'Product Backlog Item',stageDev:'Bug, Task',stageQa:'Test Case',stageDeploy:'Deployment Task',
   blockedTag:'Blocked',
-  poolPath:'Solvem - SDLC\\Unallocated Pool',mustTag:'Must-do',
+  poolPath:'Solvem - SDLC\\Unallocated Pool',mustTag:'Must-do',dataFixTag:'Data fix',lowClient:'One List',
   dod:'Code is peer reviewed and merged\nAcceptance criteria are met and shown to the requester\nTested by QA and the test case is closed\nNo open test rejected rework\nChange documentation and release notes are updated\nDeployed and confirmed in the agreed environment\nRemaining work is 0 and the state is Done in Azure DevOps',
   fClient:'',fTestRejected:'',fSeverity:'Microsoft.VSTS.Common.Severity',fPriority:'Microsoft.VSTS.Common.Priority',
   fOriginal:'Microsoft.VSTS.Scheduling.OriginalEstimate',fRemaining:'Microsoft.VSTS.Scheduling.RemainingWork',
@@ -788,6 +792,7 @@ function normItem(w){
     url:'https://dev.azure.com/'+enc(cfg.org)+'/'+enc(cfg.project)+'/_workitems/edit/'+w.id};
   decorate(it);return it;
 }
+const nkey=x=>String(x||'').toLowerCase().replace(/[\s_-]+/g,' ').trim();
 function decorate(it){
   /* hours is the item's own size (shirt size) and always counts toward the developer's committed hours, rejected or not. Rework hours (the 1, 3 or 5 h picker) are separate and only feed the burndown chart. */
   it.hours0=it.orig>0?it.orig:(it.rem>0?it.rem:0);
@@ -799,6 +804,11 @@ function decorate(it){
   it.rwNone=!!(it.rej&&it.open&&!(it.rwHours>0));
   it.critical=/critical/i.test(it.sev)||/^\s*1\b/.test(it.sev);
   it.p1=it.pri===1;
+  /* Data fix is critical (it pays someone). The lowest priority client ranks last, unless the item is also a Data fix. */
+  const dfk=nkey(cfg.dataFixTag),lck=nkey(cfg.lowClient);
+  it.dataFix=!!dfk&&it.tags.some(t=>nkey(t)===dfk);
+  it.lowClient=!!lck&&nkey(it.client)===lck;
+  it.lowRank=(it.lowClient&&!it.dataFix)?1:0;
   it.blocked=it.tags.some(t=>t.toLowerCase()===String(cfg.blockedTag).toLowerCase());
   it.waitDev='';it.cleared=false;
   it.tags.forEach(t=>{const m=t.match(/^Waiting-(.+)$/i);if(m)it.waitDev=m[1];if(/^Dep-Cleared$/i.test(t))it.cleared=true});
@@ -1113,7 +1123,7 @@ function stats(ds){
   const items=ds.items.filter(i=>i.cat!=='Removed');
   const dev=SB.devs().map(d=>{
     const mine=items.filter(i=>i.dev===d.name);
-    return {name:d.name,hours:mine.reduce((s,i)=>s+i.hours,0),open:mine.filter(i=>i.open).length,noEff:mine.filter(i=>!(i.hours>0)).length,crit:mine.filter(i=>i.open&&(i.critical||i.p1)).length,n:mine.length,
+    return {name:d.name,hours:mine.reduce((s,i)=>s+i.hours,0),open:mine.filter(i=>i.open).length,noEff:mine.filter(i=>!(i.hours>0)).length,crit:mine.filter(i=>i.open&&(i.critical||i.p1||i.dataFix)).length,n:mine.length,
       rw:mine.filter(i=>i.rej&&i.open).length,rwH:mine.reduce((s,i)=>s+i.rwHours,0)};
   });
   const noEff=items.filter(i=>!(i.hours>0)).length;
@@ -1223,6 +1233,7 @@ function render(ds){
   st.items.filter(i=>i.open).forEach(i=>{
     if(i.critical)add(i,'red','Critical');
     if(i.p1)add(i,'amber','P1');
+    if(i.dataFix)add(i,'red','Data fix');
     if(i.rej)add(i,'red','Test rejected');
     if(i.blocked)add(i,'red','Blocked');
     if(i.waitDev){const s2=SB.dep.status(i),w2=SB.dep.waitDays(i);add(i,s2==='overdue'?'red':'amber','Waiting on '+i.waitDev+(w2!=null?' '+w2+' d':''))}
@@ -1246,7 +1257,7 @@ function render(ds){
       '<div class="meter '+cls+'"><i style="width:'+Math.min(100,100*d.hours/cap)+'%"></i><span class="mk" style="left:'+(100*cfg.target/cap)+'%"></span></div>'+
       '<div class="kv"><span>Open items</span><b class="num">'+d.open+'</b></div>'+
       '<div class="kv"><span>No effort set</span><b class="num '+(d.noEff?'red':'')+'">'+d.noEff+'</b></div>'+
-      '<div class="kv"><span>Critical or P1 open</span><b class="num '+(d.crit?'red':'')+'">'+d.crit+'</b></div>'+
+      '<div class="kv"><span>Critical, P1 or Data fix open</span><b class="num '+(d.crit?'red':'')+'">'+d.crit+'</b></div>'+
       (S.F.rej?'<div class="kv"><span>Test rejected (burndown only)</span><b class="num '+(d.rw?'red':'')+'">'+(d.rw?d.rw+' · '+r1(d.rwH)+' h':'0')+'</b></div>':'')+'</button>';
   }).join('');
   const noteBits=[];if(st.unassigned)noteBits.push(st.unassigned+' unassigned');if(st.other)noteBits.push(st.other+' with people outside the developer list');
@@ -1634,7 +1645,7 @@ function card(it){
   return '<div class="card'+(it.rej?' rej':'')+(it._to?' saving':'')+(due&&due.k!=='done'?' dued due-'+due.k:'')+'" draggable="true" data-id="'+it.id+'">'+
     '<div class="ln first"><span class="lg1">'+SB.dep.btn(it)+SB.dep.othersBtn(it,cur.ds)+'<span class="tp">'+esc(it.type)+' '+it.id+'</span></span><button type="button" class="mvb" data-act="move" aria-label="Move this item to another state" title="Move to another state">⋯</button></div>'+
     '<a class="tt" href="'+esc(it.url)+'" target="_blank" rel="noopener">'+esc(it.title||('Work item '+it.id))+'</a>'+
-    '<div class="ln">'+(it.client?'<span class="pill accent">'+esc(it.client)+'</span>':'<span class="pill">No client</span>')+sevPill(it)+(it.pri!=null?'<span class="pill '+(it.p1?'amber':'')+'">P'+it.pri+'</span>':'')+(it.blocked?'<span class="pill red">Blocked</span>':'')+(it.rej?'<span class="pill red" title="Returned by QA or the client. Tracked as separate effort.">Test rejected</span>':'')+'</div>'+
+    '<div class="ln">'+(it.client?'<span class="pill accent">'+esc(it.client)+'</span>':'<span class="pill">No client</span>')+sevPill(it)+(it.pri!=null?'<span class="pill '+(it.p1?'amber':'')+'">P'+it.pri+'</span>':'')+(it.dataFix?'<span class="pill red" title="Tagged '+esc(cfg.dataFixTag)+'. Critical: needed to pay someone.">Data fix</span>':'')+(it.blocked?'<span class="pill red">Blocked</span>':'')+(it.rej?'<span class="pill red" title="Returned by QA or the client. Tracked as separate effort.">Test rejected</span>':'')+'</div>'+
     '<div class="ln">'+size+'<span class="mono" style="'+(stuck?'color:var(--amber)':'')+'">'+(tAge!=null?tAge+' d in testing':it.age+' d in '+esc(it.state))+'</span>'+(due?'<span class="pill '+DUE_PILL[due.k]+'" title="'+esc(due.tip)+'">'+esc(due.label)+'</span>':'')+'</div>'+(it.rej&&it.open?'<div class="ln rwsel" role="group" aria-label="Rework hours"><span class="rwl">Rework</span>'+RW_OPTS.map(h=>'<button type="button" data-act="rw" data-h="'+h+'" class="'+(it.rwHours===h?'on':'')+'" aria-pressed="'+(it.rwHours===h)+'" title="Rework hours. Kept in this browser only, not written to Azure DevOps.">'+h+' h</button>').join('')+(it.rwNone?'<span class="rwn" title="Pick 1, 3 or 5 hours">?</span>':'')+'</div>':'')+'</div>';
 }
 function render(){
@@ -1652,7 +1663,7 @@ function render(){
   const rw=mine.filter(i=>i.rej&&i.open),rwH=rw.reduce((s,i)=>s+i.rwHours,0);
   const wk=mondayOf(info&&info.finish<now?info.finish:now);
   const doneWk=mine.filter(i=>i.done&&i.sc&&i.sc>=wk);
-  const crit=mine.filter(i=>i.open&&(i.critical||i.p1)).length;
+  const crit=mine.filter(i=>i.open&&(i.critical||i.p1||i.dataFix)).length;
   const today=atMidnight(now);
   const dueToday=mine.filter(i=>i.open&&i.due&&atMidnight(i.due).getTime()===today.getTime()).length;
   const overdue=mine.filter(i=>i.open&&i.due&&atMidnight(i.due)<today).length;
@@ -1665,7 +1676,7 @@ function render(){
     '<div class="stat '+(noEff?'red':'')+'"><b class="num">'+noEff+'</b><span>Items with no effort</span></div>'+
     (S.F.rej?'<div class="stat '+(rw.length?'red':'')+'" title="Returned by QA or the client. The item\'s shirt size counts in hours committed. Rework hours only show on the burndown chart."><b class="num">'+rw.length+(rw.length?' · '+r1(rwH)+' h':'')+'</b><span>Test rejected rework (burndown only)</span></div>':'')+
     '<div class="stat"><b class="num">'+doneWk.length+'</b><span>Done this week ('+r1(doneWk.reduce((s,i)=>s+i.hours,0))+' h)</span></div>'+
-    '<div class="stat '+(crit?'red':'')+'"><b class="num">'+crit+'</b><span>Critical or P1 open</span></div>'+
+    '<div class="stat '+(crit?'red':'')+'"><b class="num">'+crit+'</b><span>Critical, P1 or Data fix open</span></div>'+
     '<div class="stat '+(overdue?'red':(dueToday?'amber':''))+'"><b class="num">'+dueToday+' / '+overdue+'</b><span>Due today / overdue</span></div>'+
     '<div class="stat '+(openIt&&openIt.age>cfg.stuck?'amber':'')+'" title="'+esc(openIt?openIt.title:'')+'"><b class="num">'+(openIt?openIt.age+' d':'None')+'</b><span>Oldest item in its state'+(openIt?' ('+esc(openIt.state)+')':'')+'</span></div>'+
     '<div class="stat '+(waiters.some(w=>SB.dep.status(w)==='overdue')?'red':(waiters.length?'amber':''))+'"><b class="num">'+waiters.length+'</b><span>Others waiting on '+esc(cur.dev)+(waiters.length?': '+esc(Array.from(new Set(waiters.map(w=>w.dev||w.who))).join(', ')):'')+'</span></div></div>';
@@ -1683,17 +1694,19 @@ function render(){
 const isMust=it=>it.tags.some(t=>t.toLowerCase()===String(cfg.mustTag||'Must-do').toLowerCase());
 const dueT=it=>it.due&&!isNaN(it.due)?atMidnight(it.due).getTime():Infinity;
 function prioCmp(a,b){
-  return ((isMust(b)?1:0)-(isMust(a)?1:0))||(((b.critical||b.p1)?1:0)-((a.critical||a.p1)?1:0))||((b.rej?1:0)-(a.rej?1:0))||
+  return ((a.lowRank||0)-(b.lowRank||0))||((b.dataFix?1:0)-(a.dataFix?1:0))||((isMust(b)?1:0)-(isMust(a)?1:0))||(((b.critical||b.p1)?1:0)-((a.critical||a.p1)?1:0))||((b.rej?1:0)-(a.rej?1:0))||
     (dueT(a)-dueT(b))||((a.pri==null?9:a.pri)-(b.pri==null?9:b.pri))||((b.cat==='InProgress'?1:0)-(a.cat==='InProgress'?1:0))||(b.age-a.age)||(a.id-b.id);
 }
 const pl=(cls,label,tip)=>'<span class="pill '+cls+'"'+(tip?' title="'+esc(tip)+'"':'')+'>'+esc(label)+'</span>';
 function whyPills(it){
   const o=[];
+  if(it.dataFix)o.push(pl('red','Data fix','Tagged '+cfg.dataFixTag+'. Critical: needed to pay someone.'));
   if(isMust(it))o.push(pl('accent','Must-do','Tagged '+(cfg.mustTag||'Must-do')+' in Azure DevOps'));
   if(it.critical)o.push(pl('red','Critical','Severity '+it.sev));
   else if(it.p1)o.push(pl('amber','P1','Priority 1 in Azure DevOps'));
   if(it.rej)o.push(pl('red','Test rejected','Returned by QA or the client'));
   if(it.pri!=null&&!it.p1)o.push(pl('','P'+it.pri,'Azure DevOps priority'));
+  if(it.lowRank)o.push(pl('amber',cfg.lowClient+' · last','Items for '+cfg.lowClient+' always rank last, even if Must-do'));
   return o.length?o.join(''):'<span class="mute">Due date, then priority</span>';
 }
 function dueCellP(it){
@@ -1721,7 +1734,7 @@ function prioHtml(mine){
   const hrs=todo.reduce((s,i)=>s+(i.hours||0),0);
   const row=(it,n)=>'<tr'+(n===1?' class="next"':'')+'><td class="rk"><span class="rkn num">'+n+'</span></td><td>'+O.itemLink(it)+'<div class="sub">'+esc(it.type)+' '+it.id+(it.client?' · '+esc(it.client):'')+(n===1?' · <b>Next up</b>':'')+'</div></td><td><div class="why">'+whyPills(it)+'</div></td><td>'+dueCellP(it)+'</td><td>'+statusCellP(it)+'</td><td>'+sizeCellP(it)+'</td></tr>';
   let h='<div class="panel prio" style="margin-bottom:14px"><div class="phead"><h3>Priority list for '+esc(cur.dev)+'</h3><span class="sub">'+todo.length+(todo.length===1?' item':' items')+' to work on · '+r1(hrs)+' h</span></div>'+
-    '<p class="sub" style="margin:0 0 10px">Ranked top to bottom: Must-do tag, then Critical or P1, then Test rejected, then the nearest due date, then Azure DevOps priority, then work already started. Blocked, waiting and In Testing items are listed underneath.</p>'+
+    '<p class="sub" style="margin:0 0 10px">Ranked top to bottom: Data fix (critical), then the Must-do tag, then Critical or P1, then Test rejected, then the nearest due date, then Azure DevOps priority, then work already started. Items for '+esc(cfg.lowClient)+' always come last, even if they are Must-do, Critical or P1. Blocked, waiting and In Testing items are listed underneath.</p>'+
     (todo.length?'<div style="overflow-x:auto"><table class="t"><thead><tr><th>#</th><th>Item</th><th>Why it is here</th><th>Due</th><th>State</th><th>Size</th></tr></thead><tbody>'+todo.map((it,i)=>row(it,i+1)).join('')+'</tbody></table></div>':'<p class="sub" style="margin:0">Nothing is waiting on '+esc(cur.dev)+' right now.</p>')+'</div>';
   if(parked.length){
     h+='<div class="panel prio"><div class="phead"><h3>Not on '+esc(cur.dev)+' right now</h3><span class="sub">'+parked.length+(parked.length===1?' item':' items')+'</span></div>'+
@@ -2120,17 +2133,18 @@ function model(){
   const need=plan?Math.max(0,net,overflow):overflow;
   const must=items.filter(isMust),open=items.filter(i=>i.open);
   return {items,plan,devs,cap,committed,joined,gone,joinedH,goneH,net,overflow,need,must,mustH:sum(must,i=>i.hours),
+    dataFix:open.filter(i=>i.dataFix),low:open.filter(i=>i.lowRank),
     noEffort:open.filter(i=>!(i.hours>0)),unassigned:open.filter(i=>!i.who),blocked:open.filter(i=>i.blocked),
     joinedSet:new Set(joined.map(i=>i.id))};
 }
-/* what could leave to make room: not started, not must-do, not Critical or P1, not rework, not unplanned.
-   Lowest priority first, then no or latest due date, then the largest. */
+/* what could leave to make room: not started, not Data fix, not rework, not unplanned, and not must-do, Critical or P1
+   unless the client is the lowest priority one. Lowest priority client first, then lowest priority, then no or latest due date, then the largest. */
 function suggest(m){
   const out={list:[],freed:0,short:false};
   if(m.need<=0)return out;
-  const c=m.items.filter(i=>i.open&&i.cat==='Proposed'&&i.hours>0&&!isMust(i)&&!i.critical&&!i.p1&&!i.rej&&!m.joinedSet.has(i.id));
+  const c=m.items.filter(i=>i.open&&i.cat==='Proposed'&&i.hours>0&&!i.dataFix&&(i.lowRank||(!isMust(i)&&!i.critical&&!i.p1))&&!i.rej&&!m.joinedSet.has(i.id));
   const pr=i=>i.pri||3,dueT=i=>(i.due&&!isNaN(i.due))?i.due.getTime():Infinity;
-  c.sort((a,b)=>pr(b)-pr(a)||dueT(b)-dueT(a)||b.hours-a.hours);
+  c.sort((a,b)=>((b.lowRank||0)-(a.lowRank||0))||pr(b)-pr(a)||dueT(b)-dueT(a)||b.hours-a.hours);
   let cum=0;
   for(const i of c){if(cum>=m.need||out.list.length>=15)break;cum+=i.hours;out.list.push({it:i,cum})}
   out.freed=cum;out.short=cum<m.need;
@@ -2177,7 +2191,7 @@ function tiles(m){
   const t1='<div class="panel"><h3>Capacity</h3><div class="big num">'+r1(m.committed)+' <small>/ '+r1(m.cap)+' h</small></div><div class="meter '+mc+'"><i style="width:'+pct+'%"></i></div>'+
     '<div class="sub">'+(m.overflow>0?hfmt(m.overflow)+' over what the team can take':hfmt(m.cap-m.committed)+' still free')+'</div></div>';
   const t2='<div class="panel"><h3>Must-do</h3><div class="big num">'+m.must.length+' <small>'+(m.must.length===1?'item':'items')+' · '+hfmt(m.mustH)+'</small></div>'+
-    '<div class="sub">'+(unmust?unmust+' not assigned yet. ':'')+'Star an item in the plan to add the "'+esc(cfg.mustTag)+'" tag.</div></div>';
+    '<div class="sub">'+(m.dataFix.length?m.dataFix.length+' '+esc(cfg.dataFixTag)+' (critical). ':'')+(unmust?unmust+' not assigned yet. ':'')+'Star an item in the plan to add the "'+esc(cfg.mustTag)+'" tag.</div></div>';
   const t3=m.plan
     ?'<div class="panel"><h3>Unplanned since the lock</h3><div class="big num" style="'+(m.joined.length?'color:var(--amber)':'')+'">+'+m.joined.length+' <small>items · +'+r1(m.joinedH)+' h</small></div>'+
       '<div class="sub">'+m.gone.length+' taken out (−'+r1(m.goneH)+' h). Net '+(m.net>=0?'+':'−')+r1(Math.abs(m.net))+' h.</div></div>'
@@ -2228,31 +2242,34 @@ function roomPanel(m){
   }
   h+='<div class="big num">'+r1(m.need)+' <small>h to move out</small></div>'+
     '<p class="sub" style="margin:2px 0 10px">'+(m.plan?'The larger of the unplanned work net of what was taken out ('+(m.net>=0?'+':'−')+r1(Math.abs(m.net))+' h) and the hours over capacity ('+r1(m.overflow)+' h).':'The hours over capacity.')+'</p>';
-  if(!s.list.length)return h+'<p class="sub" style="margin:0">There is nothing left that could move without breaking a rule: must-do, Critical, P1, rework, started and unplanned items are never suggested. Review the must-do list.</p></div>';
+  if(!s.list.length)return h+'<p class="sub" style="margin:0">There is nothing left that could move without breaking a rule: Data fix, rework, started and unplanned items are never suggested, and neither are must-do, Critical or P1 items from other clients. Review the must-do list.</p></div>';
   h+='<div class="table-wrap"><table class="t"><thead><tr><th>Could move out</th><th>Owner</th><th>Pri</th><th style="text-align:right">Hours</th><th style="text-align:right">Freed</th><th></th></tr></thead><tbody>'+
     s.list.map(x=>{const i=x.it,on=armed==='mv'+i.id;
-      return '<tr><td>'+O.itemLink(i)+'</td><td>'+ownerTxt(i)+'</td><td>'+priTxt(i)+'</td><td class="num" style="text-align:right">'+r1(i.hours)+' h</td><td class="num" style="text-align:right">'+r1(x.cum)+' h</td>'+
+      return '<tr><td>'+O.itemLink(i)+(i.lowRank?' '+pill(cfg.lowClient,'amber','Lowest priority client. Suggested first, even if Must-do.'):'')+'</td><td>'+ownerTxt(i)+'</td><td>'+priTxt(i)+'</td><td class="num" style="text-align:right">'+r1(i.hours)+' h</td><td class="num" style="text-align:right">'+r1(x.cum)+' h</td>'+
         '<td style="text-align:right"><button class="btn sm'+(on?' primary':'')+'" type="button" data-act="moveout" data-id="'+i.id+'">'+(on?'Click again to confirm':'Move to pool')+'</button></td></tr>';}).join('')+'</tbody></table></div>';
   h+='<p class="sub" style="margin-top:10px">'+(s.short?'<b style="color:var(--red)">Only '+r1(s.freed)+' h can be suggested, '+r1(m.need-s.freed)+' h short.</b> ':'These free '+r1(s.freed)+' h. ')+
-    'Lowest priority first, then no or the latest due date, then the largest. Moving an item sets its iteration to the pool.</p>';
+    'Items for '+esc(cfg.lowClient)+' come first, even if Must-do, Critical or P1. Then lowest priority, then no or the latest due date, then the largest. Moving an item sets its iteration to the pool.</p>';
   return h+'</div>';
 }
 function flagsOf(i,m){
   const f=[];
+  if(i.dataFix)f.push(pill('Data fix','red','Critical: needed to pay someone'));
   if(m.joinedSet.has(i.id))f.push(pill('Unplanned','amber','Joined after the plan was locked'));
   if(i.critical)f.push(pill('Critical','red'));else if(i.p1)f.push(pill('P1','red'));
   if(i.rej&&i.open)f.push(pill('Rework','red','Test rejected'));
   if(i.blocked&&i.open)f.push(pill('Blocked','red'));
+  if(i.lowRank&&i.open)f.push(pill(cfg.lowClient+' · last','amber','Lowest priority client. Ranked last, even if Must-do.'));
   if(i.open&&!(i.hours>0))f.push(pill('No effort','','No original estimate or remaining work'));
   return f.join(' ');
 }
 function planPanel(m){
-  const defs=[['all','All',m.items.length],['must','Must-do',m.must.length],['unplanned','Unplanned',m.joined.length],['noeffort','No effort',m.noEffort.length]];
+  const defs=[['all','All',m.items.length],['must','Must-do',m.must.length],['datafix','Data fix',m.items.filter(i=>i.dataFix).length],['unplanned','Unplanned',m.joined.length],['noeffort','No effort',m.noEffort.length]];
   let list=m.items.slice();
   if(filter==='must')list=list.filter(isMust);
+  else if(filter==='datafix')list=list.filter(i=>i.dataFix);
   else if(filter==='unplanned')list=list.filter(i=>m.joinedSet.has(i.id));
   else if(filter==='noeffort')list=list.filter(i=>i.open&&!(i.hours>0));
-  list.sort((a,b)=>(isMust(b)-isMust(a))||(m.joinedSet.has(b.id)-m.joinedSet.has(a.id))||((a.pri||9)-(b.pri||9))||(b.hours-a.hours));
+  list.sort((a,b)=>((a.lowRank||0)-(b.lowRank||0))||((b.dataFix?1:0)-(a.dataFix?1:0))||(isMust(b)-isMust(a))||(m.joinedSet.has(b.id)-m.joinedSet.has(a.id))||((a.pri||9)-(b.pri||9))||(b.hours-a.hours));
   const rows=list.map(i=>{
     const must=isMust(i);
     return '<tr><td><button class="star'+(must?' on':'')+'" type="button" data-act="must" data-id="'+i.id+'" aria-pressed="'+must+'" aria-label="'+(must?'Remove from':'Mark as')+' must-do" title="'+(must?'Must-do. Click to remove the tag':'Click to mark as must-do')+'">'+(must?'★':'☆')+'</button></td>'+
@@ -2445,6 +2462,11 @@ function genSprint(it){
     let c=0;
     ids.map(id=>store.items[id]).forEach(o=>{if(c<5&&o.dev&&o.dev!=='Visitor'&&o.orig&&(o.pri===1||/Critical|High/.test(o.sev))){o.tagsOverride='Must-do';c++}});
     ids.map(id=>store.items[id]).forEach(o=>{if(c<4&&o.dev&&o.dev!=='Visitor'&&o.orig&&o.tagsOverride===undefined){o.tagsOverride='Must-do';c++}});
+    /* demo: two Data fix items, and One List items (one of them Must-do) */
+    const real=ids.map(id=>store.items[id]).filter(o=>o.dev&&o.dev!=='Visitor'&&o.orig);
+    real.filter(o=>o.tagsOverride===undefined).slice(0,2).forEach(o=>{o.tagsOverride='Data fix'});
+    const mu=real.filter(o=>o.tagsOverride==='Must-do')[0];if(mu)mu.client='One List';
+    real.filter(o=>o.tagsOverride===undefined).slice(-3).forEach(o=>{o.client='One List'});
   }
   /* guarantee a couple of demonstrations in the current sprint */
   if(key===0){
@@ -2469,6 +2491,10 @@ function genSprint(it){
     if(k[1]&&a[1]){k[1].tagsOverride='Waiting-Ali';ev(k[1],'[Board] Waiting on Ali · promised '+plus(-2)+'.',6)}
     if(k[2]){k[2].tagsOverride='Dep-Cleared';ev(k[2],'[Board] Waiting on Mark · promised '+plus(-3)+'.',6);ev(k[2],'[Board] Dependency on Mark completed.',3)}
     if(k[3])ev(k[3],'Client confirmed the new format by phone. Waiting for the sample file.',1);
+    const ru=mine('Russell').filter(o=>/^(To Do|New|In Progress|Active)$/.test(itemState(o))&&o.rejDay==null&&o.tagsOverride===undefined&&!(o.comments&&o.comments.length)&&!o.blocked);
+    if(ru[0])ru[0].tagsOverride='Data fix';
+    if(ru[1]){ru[1].tagsOverride='Must-do';ru[1].client='One List';ru[1].pri=1}
+    if(ru[2])ru[2].client='One List';
     const prog=o=>/^(In Progress|Active)$/.test(itemState(o))&&o.rejDay==null&&o.tagsOverride===undefined&&!(o.comments&&o.comments.length);
     k.filter(prog).slice(0,2).concat(a.filter(prog).slice(0,1)).forEach(o=>ev(o,'[Board] In Testing: this item is now in testing, between Dev and QA. The state stays '+itemState(o)+'.',0.02));
   }
@@ -2693,7 +2719,7 @@ function setDemo(on){
 }
 
 /* ---------- settings ---------- */
-const MAP=['org','project','area','iterFilter','boardTypes','masterType','stageAnalysis','stageDev','stageQa','stageDeploy','blockedTag','fClient','fSeverity','fPriority','fOriginal','fRemaining','fStateChange','fDue','fTestRejected','devs','ctypes','target','low','stuck','poolPath','mustTag','dod'];
+const MAP=['org','project','area','iterFilter','boardTypes','masterType','stageAnalysis','stageDev','stageQa','stageDeploy','blockedTag','fClient','fSeverity','fPriority','fOriginal','fRemaining','fStateChange','fDue','fTestRejected','devs','ctypes','target','low','stuck','poolPath','mustTag','dataFixTag','lowClient','dod'];
 const NUMS={target:1,low:1,stuck:1};
 function openSettings(){
   MAP.forEach(k=>{$('#s_'+k).value=cfg[k]==null?'':cfg[k]});
@@ -2710,6 +2736,8 @@ function saveSettings(){
   if(!cfg.devs)cfg.devs=DEFAULTS.devs;
   if(!cfg.poolPath)cfg.poolPath=DEFAULTS.poolPath;
   if(!cfg.mustTag)cfg.mustTag=DEFAULTS.mustTag;
+  if(!cfg.dataFixTag)cfg.dataFixTag=DEFAULTS.dataFixTag;
+  if(!cfg.lowClient)cfg.lowClient=DEFAULTS.lowClient;
   if(cfg.low>cfg.target)cfg.low=cfg.target;
   SB.setDevs();
   sset(KEY,cfg);
